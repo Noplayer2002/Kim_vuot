@@ -31,12 +31,11 @@
 #define BAT_CUTOFF  200   // < 20% -> Khóa động cơ & nháy Đỏ
 
 // Ngưỡng ADC3 đo dòng (Vref = 2.56V -> 400 đơn vị / 1V; shunt 0.05R x gain 20 = 1V/A)
-//   0.16V (0.16A nghỉ/không tải) -> ~64
-//   1.50V..1.60V (đang tải)      -> 600..640
-//   2.00V (2.0A quá tải/kẹt)     -> 800
-#define CURR_IDLE   100   // <= 0.25V: Nghỉ / chạy không tải
-#define CURR_WORK   560   // >= 1.40V: Đang vuốt dây (có tải)
-#define CURR_STALL  800   // >= 2.00V: Quá tải / kẹt dây -> Cắt động cơ ngay
+//   0.15V (ngưỡng dưới)          -> 60  (không tải ~0.16V -> ~64)
+//   1.60V (làm việc bình thường) -> 640 (2.0V là tham chiếu thiết kế phần cứng)
+//   1.70V (ngưỡng quá tải/kẹt)   -> 680
+#define CURR_MIN    60    // >= 0.15V: Ngưỡng dưới nhận biết động cơ đang có dòng chạy (không tải ~0.16V -> ~64)
+#define CURR_STALL  680   // >= 1.70V: Quá tải / kẹt dây -> Cắt động cơ, sáng Đỏ 2s rồi ngủ
 // ============================================================================
 
 ISR(INT0_vect) {
@@ -108,16 +107,14 @@ static uint16_t adc_read(uint8_t vref_bits, uint8_t mux_bits) {
   return (sum >> 2);
 }
 
-// Hiển thị màu pin; tăng độ sáng mạnh khi ADC3 phát hiện đang có tải (~1.6V) để dễ quan sát
-static void show_status_led(uint16_t bat_adc, uint16_t curr_adc) {
-  uint8_t lvl = (curr_adc >= CURR_WORK) ? 230 : 75;
-
+// Hiển thị màu pin theo 1 mức sáng ổn định
+static void show_battery_led(uint16_t bat_adc) {
   if (bat_adc >= BAT_FULL) {
-    ws2812_set_rgb(0, lvl, 0);                        // Pin đầy: Xanh lá
+    ws2812_set_rgb(0, 180, 0);      // Pin đầy: Xanh lá
   } else if (bat_adc >= BAT_MED) {
-    ws2812_set_rgb(lvl, (uint8_t)((lvl * 2) / 3), 0); // Pin trung bình: Vàng
+    ws2812_set_rgb(180, 120, 0);    // Pin trung bình: Vàng
   } else {
-    ws2812_set_rgb(lvl, 0, 0);                        // Pin yếu: Đỏ
+    ws2812_set_rgb(200, 0, 0);      // Pin yếu: Đỏ
   }
 }
 
@@ -149,10 +146,7 @@ static void enter_power_down(void) {
     sleep_enable();
 
 #if defined(BODS) && defined(BODSE)
-    uint8_t mcucr1 = MCUCR | (1 << BODS) | (1 << BODSE);
-    uint8_t mcucr2 = mcucr1 & ~(1 << BODSE);
-    MCUCR = mcucr1;
-    MCUCR = mcucr2;
+    sleep_bod_disable();
 #endif
 
     sei();
@@ -203,9 +197,8 @@ int main(void) {
       continue;
     }
 
-    // Pin đủ áp -> Bật động cơ
+    // Pin đủ áp -> Bật động cơ (chưa bật LED cho tới khi đo được dòng >= 0.15V)
     PORTB |= (1 << PIN_MOTOR);
-    show_status_led(bat, 0);
 
     // Bỏ qua kiểm tra quá tải trong 100 ms đầu (inrush blanking) để tránh ngắt nhầm dòng khởi động
     for (uint8_t b = 0; b < 5; b++) {
@@ -215,13 +208,14 @@ int main(void) {
 
     uint8_t low_bat_cnt = 0;
     uint8_t stall_cnt = 0;
-    uint8_t trip_reason = 0; // 0: nhả bình thường, 1: pin cạn, 2: quá tải 2A
+    uint8_t trip_reason = 0; // 0: nhả bình thường, 1: pin cạn, 2: quá tải 1.7V
+    uint8_t led_on = 0;
 
     while (!(PINB & (1 << PIN_HALL))) {
       uint16_t curr = adc_read(VREF_2V56, MUX_ADC3);
       bat = adc_read(ADC2_VREF, MUX_ADC2);
 
-      // 1. Bảo vệ quá tải / kẹt dây (ADC3 >= 2.0V liên tiếp 3 lần ~ 150 ms)
+      // 1. Bảo vệ quá tải / kẹt dây (ADC3 >= 1.7V liên tiếp 3 lần)
       if (curr >= CURR_STALL) {
         if (++stall_cnt >= 3) {
           trip_reason = 2;
@@ -231,7 +225,7 @@ int main(void) {
         stall_cnt = 0;
       }
 
-      // 2. Bảo vệ sụt áp pin sâu khi có tải (ADC2 < ngưỡng liên tiếp 3 lần ~ 150 ms)
+      // 2. Bảo vệ sụt áp pin sâu khi có tải (ADC2 < ngưỡng liên tiếp 3 lần)
       if (bat < BAT_CUTOFF) {
         if (++low_bat_cnt >= 3) {
           trip_reason = 1;
@@ -241,8 +235,14 @@ int main(void) {
         low_bat_cnt = 0;
       }
 
-      // 3. Cập nhật LED theo mức pin & trạng thái tải (không tải sáng dịu, đang tải ~1.6V sáng mạnh)
-      show_status_led(bat, curr);
+      // 3. Từ 0.15V đến < 1.70V: sáng LED theo màu pin; dưới 0.15V: tắt LED
+      if (curr >= CURR_MIN && curr < CURR_STALL) {
+        show_battery_led(bat);
+        led_on = 1;
+      } else if (curr < CURR_MIN) {
+        ws2812_set_rgb(0, 0, 0);
+        led_on = 0;
+      }
       _delay_ms(50);
     }
 
@@ -250,8 +250,10 @@ int main(void) {
     PORTB &= ~(1 << PIN_MOTOR);
 
     if (trip_reason == 2) {
-      // Quá tải 2A: Nháy TÍM 3 lần và khóa chờ đến khi nhả công tắc Hall mới cho chạy lại
-      blink_alert(200, 0, 200, 3);
+      // Quá tải >= 1.7V: Sáng ĐỎ liên tục 2 giây rồi tắt LED, chờ nhả Hall để vào ngủ
+      ws2812_set_rgb(200, 0, 0);
+      _delay_ms(2000);
+      ws2812_set_rgb(0, 0, 0);
       while (!(PINB & (1 << PIN_HALL)));
       _delay_ms(30);
     } else if (trip_reason == 1) {
@@ -259,7 +261,7 @@ int main(void) {
       blink_alert(200, 0, 0, 3);
       while (!(PINB & (1 << PIN_HALL)));
       _delay_ms(30);
-    } else {
+    } else if (led_on != 0) {
       // Nhả Hall bình thường: giữ đèn báo mức pin thêm 1.5s rồi tự quay về Power-down tắt đèn
       for (uint8_t t = 0; t < 30; t++) {
         if (!(PINB & (1 << PIN_HALL))) break;
