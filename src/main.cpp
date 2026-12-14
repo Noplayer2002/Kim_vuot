@@ -9,25 +9,36 @@
 #include <stdint.h>
 
 // ============================================================================
-// KHU VỰC CẤU HÌNH THEO MẠCH THẬT (CHỈ SỬA TẠI ĐÂY TRƯỚC KHI CHỐT FILE .HEX)
+// KHU VỰC CẤU HÌNH THEO SƠ ĐỒ MẠCH U2
 // ============================================================================
 #define PIN_MOTOR   PB0   // out (chân 5)
 #define PIN_LED     PB1   // LED256_RGB (chân 6)
 #define PIN_HALL    PB2   // HALL_INT / INT0 (chân 7)
 
-// Chọn Vref cho ADC2 (PB4):
-//   0x00 = VCC (mặc định đang dùng)
-//   (1 << REFS1) = Nội 1.1V
-//   (1 << REFS2) | (1 << REFS1) = Nội 2.56V (yêu cầu VCC >= 3.0V)
-#define ADC_VREF_BITS   0x00
+// Chọn Vref theo bảng 17-3 datasheet ATtiny85 (CHÚ Ý: không dùng 111 để trống PB0)
+#define VREF_VCC    0x00
+#define VREF_2V56   ((1 << REFS2) | (1 << REFS1))
 
-// Ngưỡng ADC 10-bit (0..1023) -> cập nhật lại theo cầu phân áp pin thực tế
-#define BAT_FULL        750   // Xanh lá
-#define BAT_MED         450   // Vàng
-#define BAT_CUTOFF      200   // Dưới ngưỡng này: khóa động cơ & nháy đỏ cảnh báo
+// Chọn kênh MUX[3:0]
+#define MUX_ADC2    (1 << MUX1)                   // PB4: Đo pin
+#define MUX_ADC3    ((1 << MUX1) | (1 << MUX0))   // PB3: Đo dòng động cơ
+
+// Ngưỡng ADC2 đo pin (hiện dùng Vref = VCC để test hết hành trình pot1 trên Wokwi)
+// Khi chốt mạch thật, tính lại theo cầu phân áp pin (có thể đổi sang VREF_2V56)
+#define ADC2_VREF   VREF_VCC
+#define BAT_FULL    750   // >= 75% -> Xanh lá
+#define BAT_MED     450   // 45%..74% -> Vàng
+#define BAT_CUTOFF  200   // < 20% -> Khóa động cơ & nháy Đỏ
+
+// Ngưỡng ADC3 đo dòng (Vref = 2.56V -> 400 đơn vị / 1V; shunt 0.05R x gain 20 = 1V/A)
+//   0.16V (0.16A nghỉ/không tải) -> ~64
+//   1.50V..1.60V (đang tải)      -> 600..640
+//   2.00V (2.0A quá tải/kẹt)     -> 800
+#define CURR_IDLE   100   // <= 0.25V: Nghỉ / chạy không tải
+#define CURR_WORK   560   // >= 1.40V: Đang vuốt dây (có tải)
+#define CURR_STALL  800   // >= 2.00V: Quá tải / kẹt dây -> Cắt động cơ ngay
 // ============================================================================
 
-// Ngắt INT0 đánh thức chip từ Power-down
 ISR(INT0_vect) {
   GIMSK &= ~(1 << INT0);
 }
@@ -62,7 +73,7 @@ static void ws2812_send_byte(uint8_t val) {
   );
 }
 
-// WS2812-2020 nhận thứ tự màu G -> R -> B, sau đó chốt Reset trên 280 us
+// WS2812-2020 truyền thứ tự G -> R -> B, chốt khung Reset > 280 us
 static void ws2812_set_rgb(uint8_t r, uint8_t g, uint8_t b) {
   uint8_t sreg = SREG;
   cli();
@@ -73,17 +84,18 @@ static void ws2812_set_rgb(uint8_t r, uint8_t g, uint8_t b) {
   _delay_us(300);
 }
 
-// Đọc trung bình 4 mẫu ADC2 (PB4)
-static uint16_t adc2_read(void) {
-  PRR &= ~(1 << PRADC);                               // Cấp lại xung nhịp cho ADC
-  ADMUX = ADC_VREF_BITS | (1 << MUX1);                // Chọn Vref và kênh ADC2 (PB4)
+// Hàm đọc ADC dùng chung cho cả ADC2 và ADC3 (có chờ ổn định Vref & lọc trung bình 4 mẫu)
+static uint16_t adc_read(uint8_t vref_bits, uint8_t mux_bits) {
+  PRR &= ~(1 << PRADC);                               // Cấp clock lại cho khối ADC
   ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1); // Bật ADC, chia 64 -> 125 kHz @ 8 MHz
+  ADMUX = vref_bits | mux_bits;
 
-#if (ADC_VREF_BITS != 0x00)
-  _delay_ms(1); // Chờ Vref nội ổn định 1 ms theo datasheet
-#endif
+  // Khi dùng Vref nội (1.1V / 2.56V), datasheet yêu cầu bật ADC và chờ 1 ms để ổn định
+  if (vref_bits != VREF_VCC) {
+    _delay_ms(1);
+  }
 
-  // Bỏ mẫu đầu tiên sau khi bật ADC / đổi Vref
+  // Bỏ mẫu chuyển đổi đầu tiên sau khi bật ADC hoặc đổi Vref/kênh
   ADCSRA |= (1 << ADSC);
   while (ADCSRA & (1 << ADSC));
 
@@ -96,36 +108,47 @@ static uint16_t adc2_read(void) {
   return (sum >> 2);
 }
 
-static void show_battery_led(uint16_t adc_val) {
-  if (adc_val >= BAT_FULL) {
-    ws2812_set_rgb(0, 180, 0);      // Pin đầy: Xanh lá
-  } else if (adc_val >= BAT_MED) {
-    ws2812_set_rgb(180, 120, 0);    // Pin trung bình: Vàng
+// Hiển thị màu pin; tăng độ sáng mạnh khi ADC3 phát hiện đang có tải (~1.6V) để dễ quan sát
+static void show_status_led(uint16_t bat_adc, uint16_t curr_adc) {
+  uint8_t lvl = (curr_adc >= CURR_WORK) ? 230 : 75;
+
+  if (bat_adc >= BAT_FULL) {
+    ws2812_set_rgb(0, lvl, 0);                        // Pin đầy: Xanh lá
+  } else if (bat_adc >= BAT_MED) {
+    ws2812_set_rgb(lvl, (uint8_t)((lvl * 2) / 3), 0); // Pin trung bình: Vàng
   } else {
-    ws2812_set_rgb(200, 0, 0);      // Pin yếu: Đỏ
+    ws2812_set_rgb(lvl, 0, 0);                        // Pin yếu: Đỏ
+  }
+}
+
+static void blink_alert(uint8_t r, uint8_t g, uint8_t b, uint8_t times) {
+  for (uint8_t i = 0; i < times; i++) {
+    ws2812_set_rgb(r, g, b);
+    _delay_ms(180);
+    ws2812_set_rgb(0, 0, 0);
+    _delay_ms(180);
   }
 }
 
 static void enter_power_down(void) {
-  PORTB &= ~(1 << PIN_MOTOR);       // Tắt động cơ
-  ws2812_set_rgb(0, 0, 0);          // Xóa trạng thái (tắt) LED RGB
+  PORTB &= ~(1 << PIN_MOTOR);       // Chắc chắn tắt động cơ
+  ws2812_set_rgb(0, 0, 0);          // Xóa trạng thái LED RGB
   ADCSRA &= ~(1 << ADEN);           // Tắt khối ADC trước khi ngắt clock
   PRR |= (1 << PRADC);              // Ngắt clock ADC để giảm dòng ngủ
 
-  // Chọn Power-down (SM[1:0] = 10) và INT0 kích mức thấp (ISC0[1:0] = 00)
+  // Power-down (SM[1:0] = 10) + INT0 kích mức thấp (ISC0[1:0] = 00)
   MCUCR = (MCUCR & ~((1 << SM1) | (1 << SM0) | (1 << ISC01) | (1 << ISC00))) | (1 << SM1);
 
   while (1) {
     cli();
     if (!(PINB & (1 << PIN_HALL))) {
       sei();
-      break;                        // Hall đang mức LOW -> thoát ngủ
+      break;
     }
-    GIMSK |= (1 << INT0);           // Bật ngắt ngoài INT0 (PB2)
+    GIMSK |= (1 << INT0);
     sleep_enable();
 
 #if defined(BODS) && defined(BODSE)
-    // Chuỗi định thời tắt BOD trong Power-down (từ ATtiny85 Rev C trở lên)
     uint8_t mcucr1 = MCUCR | (1 << BODS) | (1 << BODSE);
     uint8_t mcucr2 = mcucr1 & ~(1 << BODSE);
     MCUCR = mcucr1;
@@ -139,18 +162,18 @@ static void enter_power_down(void) {
 }
 
 static void system_init(void) {
-  // Tắt Watchdog phòng trường hợp còn lưu cờ sau reset
+  // Tắt Watchdog phòng trường hợp còn giữ cờ sau Reset
   MCUSR &= ~(1 << WDRF);
   WDTCR |= (1 << WDCE) | (1 << WDE);
   WDTCR = 0x00;
 
-  // PB0, PB1 là Output; PB2 kéo lên nội (Hall), PB3 kéo lên nội (tránh thả nổi)
+  // PB0, PB1 là Output; CHỈ kéo lên nội cho PB2 (Hall).
+  // BẮT BUỘC không bật pull-up cho PB3 (ADC3) và PB4 (ADC2) để tránh sai lệch áp analog!
   DDRB = (1 << PIN_MOTOR) | (1 << PIN_LED);
-  PORTB = (1 << PIN_HALL) | (1 << PB3);
+  PORTB = (1 << PIN_HALL);
 
-  // Tắt bộ đệm số ở chân analog và tắt các ngoại vi không dùng
-  DIDR0 |= (1 << ADC2D) | (1 << ADC3D);
-  ACSR |= (1 << ACD);
+  DIDR0 |= (1 << ADC2D) | (1 << ADC3D); // Tắt bộ đệm số trên 2 chân ADC
+  ACSR |= (1 << ACD);                   // Tắt Analog Comparator
   PRR = (1 << PRTIM1) | (1 << PRTIM0) | (1 << PRUSI);
 
   ws2812_set_rgb(0, 0, 0);
@@ -160,7 +183,7 @@ int main(void) {
   system_init();
 
   while (1) {
-    // Chưa kích Hall (PB2 = HIGH) -> tắt LED RGB & đi ngủ Power-down
+    // Nghỉ: PB2 = HIGH -> xóa LED RGB & ngủ Power-down
     if (PINB & (1 << PIN_HALL)) {
       enter_power_down();
     }
@@ -169,40 +192,75 @@ int main(void) {
     _delay_ms(20);
     if (PINB & (1 << PIN_HALL)) continue;
 
-    uint16_t bat = adc2_read();
+    uint16_t bat = adc_read(ADC2_VREF, MUX_ADC2);
 
     if (bat < BAT_CUTOFF) {
-      // Pin cạn: Khóa động cơ, nháy đỏ 3 lần
+      // Pin cạn kiệt: Khóa động cơ, nháy Đỏ 3 lần
       PORTB &= ~(1 << PIN_MOTOR);
-      for (uint8_t i = 0; i < 3; i++) {
-        ws2812_set_rgb(200, 0, 0);
-        _delay_ms(200);
-        ws2812_set_rgb(0, 0, 0);
-        _delay_ms(200);
+      blink_alert(200, 0, 0, 3);
+      while (!(PINB & (1 << PIN_HALL)));
+      _delay_ms(30);
+      continue;
+    }
+
+    // Pin đủ áp -> Bật động cơ
+    PORTB |= (1 << PIN_MOTOR);
+    show_status_led(bat, 0);
+
+    // Bỏ qua kiểm tra quá tải trong 100 ms đầu (inrush blanking) để tránh ngắt nhầm dòng khởi động
+    for (uint8_t b = 0; b < 5; b++) {
+      if (PINB & (1 << PIN_HALL)) break;
+      _delay_ms(20);
+    }
+
+    uint8_t low_bat_cnt = 0;
+    uint8_t stall_cnt = 0;
+    uint8_t trip_reason = 0; // 0: nhả bình thường, 1: pin cạn, 2: quá tải 2A
+
+    while (!(PINB & (1 << PIN_HALL))) {
+      uint16_t curr = adc_read(VREF_2V56, MUX_ADC3);
+      bat = adc_read(ADC2_VREF, MUX_ADC2);
+
+      // 1. Bảo vệ quá tải / kẹt dây (ADC3 >= 2.0V liên tiếp 3 lần ~ 150 ms)
+      if (curr >= CURR_STALL) {
+        if (++stall_cnt >= 3) {
+          trip_reason = 2;
+          break;
+        }
+      } else {
+        stall_cnt = 0;
       }
+
+      // 2. Bảo vệ sụt áp pin sâu khi có tải (ADC2 < ngưỡng liên tiếp 3 lần ~ 150 ms)
+      if (bat < BAT_CUTOFF) {
+        if (++low_bat_cnt >= 3) {
+          trip_reason = 1;
+          break;
+        }
+      } else {
+        low_bat_cnt = 0;
+      }
+
+      // 3. Cập nhật LED theo mức pin & trạng thái tải (không tải sáng dịu, đang tải ~1.6V sáng mạnh)
+      show_status_led(bat, curr);
+      _delay_ms(50);
+    }
+
+    // Ngắt động cơ ngay lập tức
+    PORTB &= ~(1 << PIN_MOTOR);
+
+    if (trip_reason == 2) {
+      // Quá tải 2A: Nháy TÍM 3 lần và khóa chờ đến khi nhả công tắc Hall mới cho chạy lại
+      blink_alert(200, 0, 200, 3);
+      while (!(PINB & (1 << PIN_HALL)));
+      _delay_ms(30);
+    } else if (trip_reason == 1) {
+      // Pin cạn giữa chừng: Nháy ĐỎ 3 lần và chờ nhả công tắc Hall
+      blink_alert(200, 0, 0, 3);
       while (!(PINB & (1 << PIN_HALL)));
       _delay_ms(30);
     } else {
-      // Pin đủ áp: Chạy động cơ & báo màu LED theo mức pin
-      PORTB |= (1 << PIN_MOTOR);
-      show_battery_led(bat);
-
-      uint8_t low_cnt = 0;
-      while (!(PINB & (1 << PIN_HALL))) {
-        bat = adc2_read();
-        show_battery_led(bat);
-
-        if (bat < BAT_CUTOFF) {
-          if (++low_cnt >= 3) break;
-        } else {
-          low_cnt = 0;
-        }
-        _delay_ms(50);
-      }
-
-      PORTB &= ~(1 << PIN_MOTOR);
-
-      // Giữ đèn màu pin thêm 1.5s sau khi nhả Hall rồi tự xóa đèn đi ngủ
+      // Nhả Hall bình thường: giữ đèn báo mức pin thêm 1.5s rồi tự quay về Power-down tắt đèn
       for (uint8_t t = 0; t < 30; t++) {
         if (!(PINB & (1 << PIN_HALL))) break;
         _delay_ms(50);
